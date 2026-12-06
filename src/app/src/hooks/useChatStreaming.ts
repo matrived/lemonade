@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import type { ChatMessage, LiveStreamStats, ChatCompletionStats } from '../api';
 import type { ToolCall, ToolResult } from '../tools/lemonadeTools';
+import type { McpAppView } from '../features/mcpApps/registry';
 import { ToolLoopDetector } from './toolLoopDetector';
 import { directImageFollowupContent } from '../features/images/directImageAnalysis';
 
@@ -32,6 +33,7 @@ export interface ToolExecutionPayload extends ToolResult {
   artifacts?: ToolArtifact[];
   error?: boolean;
   attachImageIds?: string[]; // transient IDs, not tool-result text or persisted history
+  app?: McpAppView;
 }
 
 export interface ChatToolRuntime {
@@ -93,6 +95,7 @@ export interface ToolCallEntry {
   result: string;
   status: 'running' | 'done' | 'error';
   artifacts?: ToolArtifact[];
+  app?: McpAppView;
 }
 
 
@@ -123,7 +126,7 @@ export interface ChatStreamingResult {
 
 export function useChatStreaming(
   onDone: (convoId: string, stats: ChatCompletionStats, toolCalls?: ToolCallEntry[]) => void,
-  onError: (convoId: string, message: string) => void,
+  onError: (convoId: string, message: string, toolCalls?: ToolCallEntry[]) => void,
 ): ChatStreamingResult {
   const [activeStreams, setActiveStreams] = useState<Record<string, StreamState>>({});
   const [liveStats, setLiveStats] = useState<Record<string, LiveStreamStats>>({});
@@ -213,6 +216,11 @@ export function useChatStreaming(
     let toolsDisabled = false;
     let blockedOnlyRounds = 0;
     const allToolCalls: ToolCallEntry[] = [];
+    const reportError = (message: string) => {
+      if (!ownsConversation() || controller.signal.aborted) return;
+      const completed = allToolCalls.filter(entry => entry.status !== 'running');
+      onError(convoId, message, completed.length ? completed : undefined);
+    };
 
     const runCompletion = async (): Promise<void> => {
       const { default: api } = await import(/* webpackChunkName: "api-client" */ '../api');
@@ -251,7 +259,7 @@ export function useChatStreaming(
                 return;
               }
               if (toolsDisabled) {
-                onError(convoId, 'The model requested tools despite loop protection disabling tool calls.');
+                reportError('The model requested tools despite loop protection disabling tool calls.');
                 cleanupIfOwned();
                 resolve();
                 return;
@@ -278,43 +286,43 @@ export function useChatStreaming(
 
               // Skip only invocations already blocked by repeated identical errors.
               const blockedReasons = toolCalls.map(tc => toolLoopDetector.blockedReason(tc));
-              const results: ToolExecutionPayload[] = await Promise.all(toolCalls.map((tc, i) => {
+              const results: ToolExecutionPayload[] = await Promise.all(toolCalls.map(async (tc, i) => {
                 const reason = blockedReasons[i];
-                return reason ? {
+                const r: ToolExecutionPayload = reason ? {
                   role: 'tool' as const,
                   tool_call_id: tc.id,
                   content: JSON.stringify({ error: `Skipped: ${reason}` }),
                   displayResult: `Skipped: ${reason}`,
                   error: true,
-                } : runtime!.execute(tc as ToolCall, controller.signal);
+                } : await runtime!.execute(tc as ToolCall, controller.signal);
+                // Keep completed results even if a sibling tool rejects.
+                // Never attach results from a stopped or superseded request.
+                if (!ownsConversation() || controller.signal.aborted) return r;
+                const entry = runningEntries[i];
+                entry.artifacts = r.artifacts;
+                entry.app = r.app;
+                if (r.displayResult) {
+                  entry.result = r.displayResult;
+                  entry.status = r.error ? 'error' : 'done';
+                } else {
+                  try {
+                    const parsed = JSON.parse(r.content);
+                    entry.result = parsed.error ? `Error: ${parsed.error}` : summarizeResult(entry.name, parsed);
+                    entry.status = parsed.error ? 'error' : 'done';
+                  } catch {
+                    entry.result = r.content.slice(0, 200);
+                    entry.status = r.error ? 'error' : 'done';
+                  }
+                }
+                return r;
               }));
 
               // Backends may ignore cancellation. Discard late results from
               // a stopped conversation rather than exposing them to the user.
-              if (controller.signal.aborted) {
+              if (!ownsConversation() || controller.signal.aborted) {
                 dropTokenBufferIfOwned();
                 resolve();
                 return;
-              }
-
-              // Update entries with results
-              for (let j = 0; j < runningEntries.length; j++) {
-                const r = results[j];
-                const entry = runningEntries[j];
-                entry.artifacts = r.artifacts;
-                if (r.displayResult) {
-                  entry.result = r.displayResult;
-                  entry.status = r.error ? 'error' : 'done';
-                  continue;
-                }
-                try {
-                  const parsed = JSON.parse(r.content);
-                  entry.result = parsed.error ? `Error: ${parsed.error}` : summarizeResult(entry.name, parsed);
-                  entry.status = parsed.error ? 'error' : 'done';
-                } catch {
-                  entry.result = r.content.slice(0, 200);
-                  entry.status = r.error ? 'error' : 'done';
-                }
               }
 
               // Keep every tool result in the model's history, including unsuccessful ones.
@@ -383,7 +391,7 @@ Some tool calls were skipped after repeated identical failures. Other tools rema
                 reject(err);
               }
             } catch (err: unknown) {
-              if (controller.signal.aborted) {
+              if (!ownsConversation() || controller.signal.aborted) {
                 dropTokenBufferIfOwned();
                 cleanupIfOwned();
                 resolve();
@@ -402,7 +410,7 @@ Some tool calls were skipped after repeated identical failures. Other tools rema
                 [convoId]: { ...(prev[convoId] || { content: '', thinking: '', toolCalls: [] }), toolStatus: undefined, toolCalls: [...allToolCalls] },
               }));
               dropTokenBufferIfOwned();
-              onError(convoId, `Tool execution failed: ${msg}`);
+              reportError(`Tool execution failed: ${msg}`);
               cleanupIfOwned();
               resolve();
             }
@@ -446,9 +454,9 @@ Some tool calls were skipped after repeated identical failures. Other tools rema
             }
 
             if (stats.finishReason === 'length') {
-              onError(convoId, 'The model reached its context or output token limit (finish_reason=length). Increase context size or reduce chat history/tools.');
+              reportError('The model reached its context or output token limit (finish_reason=length). Increase context size or reduce chat history/tools.');
             } else if (!stats.content.trim() && allToolCalls.length === 0) {
-              onError(convoId, 'The model returned no visible answer (reasoning-only or empty completion). Its context may be full; increase context size or disable tools.');
+              reportError('The model returned no visible answer (reasoning-only or empty completion). Its context may be full; increase context size or disable tools.');
             } else {
               onDone(convoId, stats, allToolCalls.length > 0 ? [...allToolCalls] : undefined);
             }
@@ -459,12 +467,12 @@ Some tool calls were skipped after repeated identical failures. Other tools rema
           onError: (err) => {
             if (err.name === 'AbortError') { cleanupIfOwned(); resolve(); return; }
             dropTokenBufferIfOwned();
-            onError(convoId, err.message);
+            reportError(err.message);
             cleanupIfOwned();
             resolve();
           },
           signal: controller.signal,
-        });
+        }).catch(reject);
       });
     };
 
@@ -482,7 +490,13 @@ Some tool calls were skipped after repeated identical failures. Other tools rema
       controllersRef.current.delete(id);
     };
 
-    await runCompletion();
+    try {
+      await runCompletion();
+    } catch (error) {
+      dropTokenBufferIfOwned();
+      reportError(error instanceof Error ? error.message : String(error));
+      cleanupIfOwned();
+    }
   }, [onDone, onError, scheduleTokenFlush]);
 
   const stop = useCallback((convoId: string): { content: string; thinking?: string } | null => {
